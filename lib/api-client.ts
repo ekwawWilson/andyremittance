@@ -1838,6 +1838,10 @@ export interface ImportSheet {
   /** The branch's current business date — tellers' pending list defaults to it. */
   branchServerDate: string | null;
   existingRate: number | null;
+  /** The other side (branch itself vs main branch) already imported this branch + date. */
+  blockedByOtherBranch?: boolean;
+  /** This sheet of this exact file was imported before. */
+  priorImport?: { importedAt: string; importedBy: string | null; details: unknown } | null;
   summary: {
     total: number;
     importable: number;

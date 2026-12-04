@@ -52,18 +52,26 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Was this exact file already imported?
+    // Was this exact file already imported (any sheet)? Per-sheet checks follow below.
     const priorImport = await importService.findPriorImport(fileHash);
 
-    // Map sheet names onto real branches.  A branch-scoped user (teller, branch
-    // manager) may only import into their own branch, so narrow the list here —
-    // otherwise the review screen offers branches the commit would reject with a 403.
+    // Map sheet names onto real branches.  A branch-scoped user may only import
+    // into their own branch — unless their branch is the main branch, which imports
+    // day sheets for every branch. Narrow the list here, otherwise the review screen
+    // offers branches the commit would reject with a 403.
     const scopedReceivingPointId = request.headers.get('x-receiving-point-id');
+    const scopedPoint = scopedReceivingPointId
+      ? await prisma.receivingPoint.findUnique({
+          where: { id: scopedReceivingPointId },
+          select: { isMainBranch: true },
+        })
+      : null;
+    const limitToOwnBranch = !!scopedReceivingPointId && !scopedPoint?.isMainBranch;
 
     const receivingPoints = await prisma.receivingPoint.findMany({
       where: {
         isActive: true,
-        ...(scopedReceivingPointId ? { id: scopedReceivingPointId } : {}),
+        ...(limitToOwnBranch ? { id: scopedReceivingPointId! } : {}),
       },
       select: { id: true, code: true, name: true, serverDate: true },
     });
@@ -85,13 +93,38 @@ export async function POST(request: NextRequest) {
           issues.push({
             severity: 'error',
             code: 'NO_BRANCH',
-            message: scopedReceivingPointId
-              ? `This sheet is for "${sheet.branchCode ?? 'another branch'}", which is outside your branch. Someone at that branch must import it.`
+            message: limitToOwnBranch
+              ? `This sheet is for "${sheet.branchCode ?? 'another branch'}", which is outside your branch. Someone at that branch (or the main branch) must import it.`
               : sheet.branchCode
                 ? `No active receiving point matches "${sheet.branchCode}". Pick the branch manually.`
                 : 'Could not determine the branch from the sheet name. Pick it manually.',
           });
         }
+
+        // One side imports a branch's day: the branch itself, or the main branch on its
+        // behalf — never both. Block the sheet if the other side already imported it.
+        let blockedByOtherBranch = false;
+        if (matched && sheet.transactionDate) {
+          const cross = await importService.findCrossBranchImport(
+            matched,
+            sheet.transactionDate,
+            scopedReceivingPointId
+          );
+          if (cross) {
+            blockedByOtherBranch = true;
+            issues.push({
+              severity: 'error',
+              code: 'IMPORTED_BY_OTHER_BRANCH',
+              message:
+                `${matched.name}'s sheet for ${sheet.transactionDate} was already imported by ` +
+                `${cross.userName} (${cross.importerBranch}) on ${cross.importedAt.toISOString().slice(0, 10)}. ` +
+                `It cannot be imported again from here.`,
+            });
+          }
+        }
+
+        // Has this sheet of this exact file been imported before?
+        const sheetPriorImport = await importService.findPriorImport(fileHash, sheet.sheetName);
 
         // Flag rows that already exist for this branch + date.
         let rows = sheet.rows;
@@ -149,11 +182,19 @@ export async function POST(request: NextRequest) {
           receivingPointName: matched?.name ?? null,
           branchServerDate: matched ? matched.serverDate.toISOString().slice(0, 10) : null,
           existingRate: existingRate ? Number(existingRate.cadToGhs) : null,
+          blockedByOtherBranch,
+          priorImport: sheetPriorImport
+            ? {
+                importedAt: sheetPriorImport.timestamp,
+                importedBy: sheetPriorImport.userName,
+                details: sheetPriorImport.changes,
+              }
+            : null,
           summary: {
             total: rows.length,
             // A sheet whose branch could not be resolved cannot be imported at all,
             // whatever its individual rows look like.
-            importable: matched ? rows.filter((r) => r.include).length : 0,
+            importable: matched && !blockedByOtherBranch ? rows.filter((r) => r.include).length : 0,
             errors: rows.filter((r) => r.issues.some((i) => i.severity === 'error')).length,
             warnings: rows.filter((r) => r.issues.some((i) => i.severity === 'warning')).length,
             alreadyImported: rows.filter((r) => r.issues.some((i) => i.code === 'ALREADY_IMPORTED')).length,

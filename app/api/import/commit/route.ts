@@ -9,7 +9,7 @@
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { successResponse, errorResponse } from '@/lib/utils/api-response';
-import { requirePermission, ensureReceivingPointAccess } from '@/lib/auth/permissions';
+import { requirePermission } from '@/lib/auth/permissions';
 import { ExcelImportService } from '@/lib/services/excel-import.service';
 import prisma from '@/lib/db/prisma';
 
@@ -50,17 +50,37 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
     const input = commitSchema.parse(body);
 
-    // A branch-scoped user may only import into their own branch.
-    const scopeError = ensureReceivingPointAccess(
-      request,
-      input.receivingPointId,
-      'You can only import transactions for your own branch.'
-    );
-    if (scopeError) return scopeError;
+    // A branch-scoped user may only import into their own branch, unless their
+    // branch is the main branch, which imports day sheets for every branch.
+    const scopedReceivingPointId = request.headers.get('x-receiving-point-id');
+    if (scopedReceivingPointId && scopedReceivingPointId !== input.receivingPointId) {
+      const scopedPoint = await prisma.receivingPoint.findUnique({
+        where: { id: scopedReceivingPointId },
+        select: { isMainBranch: true },
+      });
+      if (!scopedPoint?.isMainBranch) {
+        return errorResponse('You can only import transactions for your own branch.', 403);
+      }
+    }
 
-    // Guard against silently importing the same workbook twice.
+    // One side imports a branch's day — the branch itself or the main branch, never both.
+    const target = await prisma.receivingPoint.findUnique({
+      where: { id: input.receivingPointId },
+      select: { id: true, code: true, name: true },
+    });
+    if (!target) return errorResponse('Receiving point not found', 404);
+    const cross = await importService.findCrossBranchImport(target, input.transactionDate, scopedReceivingPointId);
+    if (cross) {
+      return errorResponse(
+        `${target.name}'s sheet for ${input.transactionDate} was already imported by ${cross.userName} ` +
+          `(${cross.importerBranch}) on ${cross.importedAt.toISOString().slice(0, 10)}. It cannot be imported again from here.`,
+        409
+      );
+    }
+
+    // Guard against silently importing the same sheet of the same workbook twice.
     if (!input.confirmReimport) {
-      const prior = await importService.findPriorImport(input.fileHash);
+      const prior = await importService.findPriorImport(input.fileHash, input.sheetName);
       if (prior) {
         return errorResponse(
           `This file was already imported on ${prior.timestamp.toISOString().split('T')[0]} by ${prior.userName ?? 'a user'}. ` +

@@ -146,13 +146,76 @@ export class ExcelImportService {
     return [nameKey(row.senderName), nameKey(row.receiverName), money(row.cadAmount).toFixed(2)].join('|');
   }
 
-  /** Has this exact file already been imported? Returns the prior batch, if any. */
-  async findPriorImport(fileHash: string) {
+  /**
+   * Has this sheet of this exact file already been imported? Returns the prior batch, if any.
+   * Keyed per sheet so importing ACCRA and then KUMASI from the same workbook is not
+   * mistaken for a re-import. Without a sheet name, matches any sheet of the file.
+   */
+  async findPriorImport(fileHash: string, sheetName?: string) {
     return prisma.auditLog.findFirst({
-      where: { action: 'IMPORT_TRANSACTIONS', entity: 'ImportBatch', entityId: fileHash },
+      where: {
+        action: 'IMPORT_TRANSACTIONS',
+        entity: 'ImportBatch',
+        entityId: fileHash,
+        ...(sheetName ? { changes: { path: ['sheetName'], equals: sheetName } } : {}),
+      },
       orderBy: { timestamp: 'desc' },
       select: { id: true, timestamp: true, userName: true, changes: true },
     });
+  }
+
+  /**
+   * One side imports a branch's day: either that branch's own users, or head office
+   * (main-branch users and unscoped admins) on its behalf — never both. Returns the earlier
+   * import from the OTHER side for this branch + business date, if there is one.
+   */
+  async findCrossBranchImport(
+    target: { id: string; code: string },
+    transactionDate: string,
+    importerReceivingPointId: string | null
+  ): Promise<{ userName: string; importedAt: Date; importerBranch: string } | null> {
+    const prior = await prisma.auditLog.findMany({
+      where: {
+        action: 'IMPORT_TRANSACTIONS',
+        entity: 'ImportBatch',
+        AND: [
+          { changes: { path: ['branch'], equals: target.code } },
+          { changes: { path: ['transactionDate'], equals: transactionDate } },
+        ],
+      },
+      orderBy: { timestamp: 'asc' },
+      select: { userId: true, userName: true, timestamp: true },
+    });
+    if (prior.length === 0) return null;
+
+    const users = await prisma.user.findMany({
+      where: { id: { in: prior.map((p) => p.userId).filter((u): u is string => !!u) } },
+      select: { id: true, receivingPointId: true, receivingPoint: { select: { name: true } } },
+    });
+    const userById = new Map(users.map((u) => [u.id, u]));
+
+    // Two sides: the branch's own users ("local"), and head office — main-branch users
+    // plus unscoped admins. For the main branch itself both are the same side.
+    const targetPoint = await prisma.receivingPoint.findUnique({
+      where: { id: target.id },
+      select: { isMainBranch: true },
+    });
+    const isLocal = (receivingPointId: string | null | undefined) =>
+      !targetPoint?.isMainBranch && receivingPointId === target.id;
+
+    const importerIsLocal = isLocal(importerReceivingPointId);
+    for (const p of prior) {
+      const u = p.userId ? userById.get(p.userId) : undefined;
+      const priorIsLocal = isLocal(u?.receivingPointId);
+      if (priorIsLocal !== importerIsLocal) {
+        return {
+          userName: p.userName ?? 'another user',
+          importedAt: p.timestamp,
+          importerBranch: u?.receivingPoint?.name ?? 'head office',
+        };
+      }
+    }
+    return null;
   }
 
   // ─── commit ────────────────────────────────────────────────────────────────

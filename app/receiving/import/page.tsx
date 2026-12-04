@@ -198,6 +198,7 @@ export default function ImportDaySheetPage() {
     if (!sheet.receivingPointId) { setError('Pick a branch for this sheet first.'); return; }
     if (!sheet.transactionDate) { setError('Set the business date for this sheet first.'); return; }
     if (selected.length === 0) { setError('No rows selected.'); return; }
+    if (sheet.blockedByOtherBranch) { setError('This sheet was already imported by the other branch for this date.'); return; }
     if (blockingErrors.length > 0) {
       setError(`${blockingErrors.length} selected row(s) still have errors. Fix or deselect them.`);
       return;
@@ -235,7 +236,9 @@ export default function ImportDaySheetPage() {
       patchSheet({
         rows: sheet.rows.map((r) => (r.include ? { ...r, include: false } : r)),
         summary: { ...sheet.summary, importable: 0 },
+        priorImport: { importedAt: new Date().toISOString(), importedBy: 'you', details: null },
       });
+      setAckReimport(false);
     } else {
       setError(res.error ?? 'Import failed.');
     }
@@ -351,12 +354,19 @@ export default function ImportDaySheetPage() {
       {/* ── Review ─────────────────────────────────────────────────────── */}
       {preview && sheet && (
         <>
-          {preview.priorImport && !result && (
+          {sheet.priorImport && !result && (
             <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-              <span className="font-medium">This file was imported before</span> — on{' '}
-              {new Date(preview.priorImport.importedAt).toLocaleDateString()} by{' '}
-              {preview.priorImport.importedBy ?? 'a user'}. Importing again will create a second set of
+              <span className="font-medium">The {sheet.sheetName} sheet of this file was imported before</span> — on{' '}
+              {new Date(sheet.priorImport.importedAt).toLocaleDateString()} by{' '}
+              {sheet.priorImport.importedBy ?? 'a user'}. Importing again will create a second set of
               transactions.
+            </div>
+          )}
+
+          {sheet.blockedByOtherBranch && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+              <span className="font-medium">This sheet is locked.</span>{' '}
+              {sheet.issues.find((i) => i.code === 'IMPORTED_BY_OTHER_BRANCH')?.message}
             </div>
           )}
 
@@ -379,6 +389,7 @@ export default function ImportDaySheetPage() {
                 }`}
               >
                 {s.sheetName}
+                {s.blockedByOtherBranch && <span className="ml-1.5 text-xs text-red-600">(locked)</span>}
                 <span className="ml-2 rounded-full bg-gray-100 px-2 py-0.5 text-xs text-gray-600">
                   {s.summary.importable}/{s.summary.total}
                 </span>
@@ -666,6 +677,7 @@ export default function ImportDaySheetPage() {
               disabled={
                 selected.length === 0 ||
                 blockingErrors.length > 0 ||
+                Boolean(sheet.blockedByOtherBranch) ||
                 !sheet.receivingPointId ||
                 !sheet.transactionDate ||
                 isImporting
@@ -700,7 +712,7 @@ export default function ImportDaySheetPage() {
               be undone in bulk — individual transactions must be cancelled one at a time.
             </p>
 
-            {preview?.priorImport && (
+            {sheet.priorImport && (
               <label className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
                 <input
                   type="checkbox"
@@ -709,8 +721,8 @@ export default function ImportDaySheetPage() {
                   className="mt-0.5 h-4 w-4 rounded border-amber-400"
                 />
                 <span>
-                  This file was already imported on{' '}
-                  {new Date(preview.priorImport.importedAt).toLocaleDateString()}. I understand this
+                  The {sheet.sheetName} sheet of this file was already imported on{' '}
+                  {new Date(sheet.priorImport.importedAt).toLocaleDateString()}. I understand this
                   creates a <strong>second</strong> set of transactions.
                 </span>
               </label>
@@ -721,7 +733,7 @@ export default function ImportDaySheetPage() {
               <Button
                 onClick={() => handleImport(ackReimport)}
                 isLoading={isImporting}
-                disabled={Boolean(preview?.priorImport) && !ackReimport}
+                disabled={Boolean(sheet.priorImport) && !ackReimport}
               >
                 Import
               </Button>

@@ -75,6 +75,10 @@ model ReceivingPoint {
   phone    String?
   isActive Boolean @default(true)
 
+  // The main branch (Accra) imports day sheets for any branch; other branches
+  // import only their own tab.
+  isMainBranch Boolean @default(false)
+
   // Business date — advances to the next day when receiving EOD is closed
   serverDate DateTime @default(now()) @db.Date
 
