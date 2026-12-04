@@ -11,7 +11,31 @@ interface NavItem {
   href: string;
   icon: React.ReactNode;
   roles?: string[];
+  /** Also shown to users outside `roles` who hold this permission (per-user grant). */
+  permission?: string;
   children?: NavItem[];
+}
+
+/**
+ * Menu items the user may see. An item limited by `roles` is still shown when the
+ * user holds its `permission`; for a role-limited group, only the children whose
+ * permission the user holds are shown.
+ */
+export function filterNavForUser(
+  items: NavItem[],
+  user: { role: string; permissions?: string[] } | null
+): NavItem[] {
+  const has = (key?: string) => !!key && !!user?.permissions?.includes(key);
+  const out: NavItem[] = [];
+  for (const item of items) {
+    if (!item.roles || (user && item.roles.includes(user.role)) || has(item.permission)) {
+      out.push(item);
+      continue;
+    }
+    const granted = item.children?.filter((c) => has(c.permission));
+    if (granted && granted.length > 0) out.push({ ...item, children: granted });
+  }
+  return out;
 }
 
 interface SidebarProps {
@@ -143,7 +167,7 @@ export const receivingNav: NavItem[] = [
     name: 'Branch Admin', href: '/receiving/admin', icon: icons.settings,
     roles: ['RECEIVING_ADMIN', 'MANAGER', 'SUPER_ADMIN', 'ADMIN'],
     children: [
-      { name: 'Transfer Approvals', href: '/receiving/admin/transfers',        icon: icons.money    },
+      { name: 'Transfer Approvals', href: '/receiving/admin/transfers',        icon: icons.money, permission: 'MANAGE_VAULT_TRANSFERS' },
       { name: 'Reconciliations',    href: '/receiving/admin/reconciliations',  icon: icons.chart    },
       { name: 'Reversals & Edits',  href: '/receiving/admin/change-requests',  icon: icons.sync     },
       { name: 'Daily Report',       href: '/receiving/admin/reports/daily',    icon: icons.chart    },
@@ -294,7 +318,7 @@ export default function Sidebar({ portal }: SidebarProps) {
     portal === 'receiving' ? receivingNav :
     getAdminNav(role);
 
-  const visibleNavItems = navItems.filter((item) => !item.roles || (user && item.roles.includes(user.role)));
+  const visibleNavItems = filterNavForUser(navItems, user);
   const activeHref = flattenNavItems(visibleNavItems)
     .filter((item) => routeMatches(pathname, item.href))
     .sort((a, b) => b.href.length - a.href.length)[0]?.href;

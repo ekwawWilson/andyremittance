@@ -8,6 +8,7 @@ import Sidebar, {
   sendingNav,
   receivingNav,
   getAdminNav,
+  filterNavForUser,
   portalAccent,
   ALL_PORTALS,
 } from './Sidebar';
@@ -312,7 +313,7 @@ function MoreBottomSheet({ portal, isOpen, onClose }: { portal: 'sending' | 'rec
     portal === 'receiving' ? receivingNav :
     getAdminNav(role);
 
-  const visibleNavItems = navItems.filter((item) => !item.roles || (user && item.roles.includes(user.role)));
+  const visibleNavItems = filterNavForUser(navItems, user);
   const userAllowedPortals = allowedPortals(role);
 
   function isActive(href: string) {

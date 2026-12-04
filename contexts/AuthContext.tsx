@@ -51,6 +51,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const response = await apiClient.login(email, password);
     if (response.success && response.data) {
       setUser(response.data.user);
+      // The login response has no permission list; load the full profile so
+      // per-user grants (menu items, actions) apply without a page refresh.
+      void apiClient.getProfile().then((profile) => {
+        if (profile.success && profile.data) setUser(profile.data);
+      });
       return { success: true, role: response.data.user.role };
     }
     return { success: false, error: response.error || 'Login failed' };

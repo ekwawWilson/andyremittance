@@ -77,7 +77,16 @@ export async function GET(request: NextRequest) {
 
     // Admins/managers see all requests for their branch; tellers see only their own
     const isSuperAdmin = ['SUPER_ADMIN', 'ADMIN'].includes(userRole);
-    const isBranchAdmin = ['RECEIVING_ADMIN', 'MANAGER'].includes(userRole);
+    // A user granted MANAGE_VAULT_TRANSFERS (e.g. a senior teller) approves for
+    // their branch, so they see the branch's requests like a branch admin.
+    let isBranchAdmin = ['RECEIVING_ADMIN', 'MANAGER'].includes(userRole);
+    if (!isBranchAdmin && !isSuperAdmin && receivingPointId) {
+      const grant = await prisma.permission.findFirst({
+        where: { userId, key: 'MANAGE_VAULT_TRANSFERS' },
+        select: { id: true },
+      });
+      isBranchAdmin = !!grant;
+    }
     const isTeller = userRole === 'TELLER';
 
     // Validate status against the enum so Prisma's where input stays typed
