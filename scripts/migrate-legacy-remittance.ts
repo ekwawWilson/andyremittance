@@ -28,21 +28,35 @@
  * Migrated rows are historical records only, so the books continue to reflect
  * live activity alone.
  *
- * Idempotent: every transaction's note carries [legacy:<TransAuto>], and rows
+ * Idempotent: every transaction's note carries a legacy marker, and rows
  * already present are skipped, so the script can be re-run or resumed safely.
+ * ACCRA rows use [legacy:<TransAuto>]; every other branch has its own database
+ * whose TransAuto numbers can collide with Accra's, so those use
+ * [legacy-<BRANCH>:<TransAuto>] (e.g. [legacy-KUMASI:105634]).
+ *
+ * Preview: a dry run also writes legacy-preview-<BRANCH>.csv (every row, with
+ * its status, mode and any flag) and reports rows that look like transfers
+ * already in this system for ANY branch (same date, sender, receiver and CAD).
+ * Pass --skip-duplicates to leave those out on --confirm, or --resolve-duplicates
+ * to load them with the rules described at RESOLVE_DUPLICATES below.
+ *
+ * --fund-payable credits PAYABLE-GHS-<branch> with the unpaid rows' GHS total and
+ * posts a SYNC_ALLOCATION journal (as an import does), so they can be paid out.
+ * This is the only ledger movement the script ever makes, and only once per branch.
  *
  * Usage:
  *   npx tsx scripts/migrate-legacy-remittance.ts                 # dry run
  *   npx tsx scripts/migrate-legacy-remittance.ts --confirm
  *   npx tsx scripts/migrate-legacy-remittance.ts --confirm --year 2026
- *   npx tsx scripts/migrate-legacy-remittance.ts --confirm --branch KUMASI
+ *   npx tsx scripts/migrate-legacy-remittance.ts --confirm --branch KUMASI --skip-duplicates
  *
  * Source credentials come from the environment — never commit them:
- *   LEGACY_DB_SERVER  LEGACY_DB_NAME  LEGACY_DB_USER  LEGACY_DB_PASS
+ *   LEGACY_DB_SERVER  LEGACY_DB_NAME  LEGACY_DB_USER  LEGACY_DB_PASS  [LEGACY_DB_PORT=1433]
  */
 
 import sql from 'mssql';
 import { randomUUID } from 'crypto';
+import { writeFileSync } from 'fs';
 import { Prisma } from '@prisma/client';
 import prisma from '../lib/db/prisma';
 import { normaliseMomoNumber, tidyName } from '../lib/services/excel-import.parser';
@@ -59,7 +73,21 @@ const arg = (name: string) => {
 };
 const YEAR = arg('--year');
 const BRANCH_CODE = (arg('--branch') ?? 'ACCRA').toUpperCase();
+const SKIP_DUPLICATES = argv.includes('--skip-duplicates');
+// Resolve look-alikes instead of loading them blindly:
+//   paid here + paid there   → load as paid, noted
+//   unpaid here + paid there → load as CANCELLED ("paid at <branch> as <code>")
+//   paid here + open there   → load as paid AND close the open copy there
+const RESOLVE_DUPLICATES = argv.includes('--resolve-duplicates');
+// Create/credit the branch payable for the unpaid rows so tellers can pay them,
+// exactly as a day-sheet import does. Runs once per branch.
+const FUND_PAYABLE = argv.includes('--fund-payable');
 const BATCH = 500;
+
+// Accra was migrated first with the plain marker; other branches are namespaced.
+const MARKER_PREFIX = BRANCH_CODE === 'ACCRA' ? '[legacy:' : `[legacy-${BRANCH_CODE}:`;
+const markerOf = (transAuto: number) => `${MARKER_PREFIX}${transAuto}]`;
+const MARKER_RE = new RegExp(`^${MARKER_PREFIX.replace(/[[\]]/g, '\\$&')}(\\d+)\\]`);
 
 // ─── Source shape ────────────────────────────────────────────────────────────
 
@@ -77,6 +105,7 @@ interface LegacyRow {
   DeliveredBy: string | null;
   ReceivedBy: string | null;
   ReceiptNo: string | null;
+  EnteredBy: string | null;
 }
 
 /** The old system stored the payout channel in ID_Type, not an identity document. */
@@ -126,7 +155,10 @@ async function main() {
   }
 
   // ── Destination prerequisites ──────────────────────────────────────────────
-  const branch = await prisma.receivingPoint.findUnique({ where: { code: BRANCH_CODE } });
+  const branch = await prisma.receivingPoint.findUnique({
+    where: { code: BRANCH_CODE },
+    select: { id: true, code: true, name: true },
+  });
   if (!branch) throw new Error(`Receiving point "${BRANCH_CODE}" not found.`);
 
   const actor = await prisma.user.findFirst({
@@ -146,7 +178,7 @@ async function main() {
     database: process.env.LEGACY_DB_NAME!,
     user: process.env.LEGACY_DB_USER!,
     password: process.env.LEGACY_DB_PASS!,
-    port: 1433,
+    port: Number(process.env.LEGACY_DB_PORT ?? 1433),
     options: { encrypt: false, trustServerCertificate: true, enableArithAbort: true },
     connectionTimeout: 30_000,
     requestTimeout: 300_000,
@@ -159,7 +191,7 @@ async function main() {
       SELECT r.TransAuto, r.TransDate, r.Sender, r.Recipient,
              CAST(r.CAN_Amount AS float) AS CAN_Amount,
              CAST(r.Amount AS float)     AS Amount,
-             r.Delivered, r.Returned,
+             r.Delivered, r.Returned, r.Inputer AS EnteredBy,
              d.DeliveryDate, d.ID_Type, d.Inputer AS DeliveredBy, d.ReceivedBy, d.ReceiptNo
       FROM petros_MoneyRec_utbl r
       OUTER APPLY (
@@ -178,12 +210,12 @@ async function main() {
 
   // ── Skip anything already migrated ─────────────────────────────────────────
   const existing = await prisma.transaction.findMany({
-    where: { notes: { startsWith: '[legacy:' } },
+    where: { notes: { startsWith: MARKER_PREFIX } },
     select: { notes: true },
   });
   const done = new Set<number>();
   for (const t of existing) {
-    const m = t.notes?.match(/^\[legacy:(\d+)\]/);
+    const m = t.notes?.match(MARKER_RE);
     if (m) done.add(Number(m[1]));
   }
   if (done.size) console.log(`Already migrated, will skip: ${done.size.toLocaleString()}\n`);
@@ -192,6 +224,40 @@ async function main() {
   if (pending.length === 0) {
     console.log('Nothing left to migrate.');
     return;
+  }
+
+  // ── Look-alikes already in the system (any branch) ─────────────────────────
+  // Same business date + sender + receiver + CAD. A transfer entered in two
+  // branches' systems (e.g. re-routed and paid elsewhere) shows up here.
+  const looseName = (s: string | null | undefined) =>
+    tidyName((s ?? '').replace(/[\d+\-]{7,}.*$/, '')).toUpperCase();
+  const lookKey = (day: string, sender: string, receiver: string, cad: number) =>
+    `${day}|${looseName(sender)}|${looseName(receiver)}|${money(cad).toFixed(2)}`;
+  const dayList = [...new Set(pending.map((r) => isoDay(r.TransDate)))];
+  const lookAlikes = new Map<string, { id: string; code: string; branch: string; status: string; subPayments: number }>();
+  for (let i = 0; i < dayList.length; i += 200) {
+    const days = dayList.slice(i, i + 200).map((d) => new Date(`${d}T00:00:00.000Z`));
+    const rowsOnDays = await prisma.transaction.findMany({
+      where: { transactionDate: { in: days }, status: { not: 'CANCELLED' } },
+      select: {
+        id: true, transactionCode: true, status: true, transactionDate: true, cadAmount: true,
+        _count: { select: { subPayments: true } },
+        receivingPoint: { select: { code: true } },
+        sender: { select: { firstName: true, lastName: true } },
+        receiver: { select: { firstName: true, lastName: true } },
+      },
+    });
+    for (const t of rowsOnDays) {
+      lookAlikes.set(
+        lookKey(
+          t.transactionDate.toISOString().slice(0, 10),
+          `${t.sender.firstName} ${t.sender.lastName}`,
+          t.receiver ? `${t.receiver.firstName} ${t.receiver.lastName}` : '',
+          Number(t.cadAmount)
+        ),
+        { id: t.id, code: t.transactionCode, branch: t.receivingPoint.code, status: t.status, subPayments: t._count.subPayments }
+      );
+    }
   }
 
   // ── One exchange rate per business day (modal implied rate) ────────────────
@@ -272,7 +338,12 @@ async function main() {
   const newReceivers: Prisma.ReceiverCreateManyInput[] = [];
   const newTransactions: Prisma.TransactionCreateManyInput[] = [];
 
-  const stats = { paid: 0, cancelled: 0, unpaid: 0, momo: 0, cash: 0, badCad: 0, noName: 0, codeFail: 0 };
+  const stats = { paid: 0, cancelled: 0, unpaid: 0, momo: 0, cash: 0, badCad: 0, noName: 0, codeFail: 0, duplicates: 0, skippedDuplicates: 0 };
+  const previewRows: string[][] = [];
+  const duplicates: Array<{ transAuto: number; day: string; sender: string; receiver: string; cad: number; status: string; match: string }> = [];
+  const unpaidRows: Array<{ transAuto: number; day: string; sender: string; receiver: string; cad: number; ghs: number }> = [];
+  let sendersReused = 0;
+  const closeElsewhere: Array<{ id: string; code: string; branch: string; transAuto: number }> = [];
 
   for (const r of pending) {
     const day = isoDay(r.TransDate);
@@ -284,6 +355,7 @@ async function main() {
     if (!tidyName(r.Sender ?? '')) stats.noName++;
     const sKey = nameKey(senderRaw);
     let senderId = senderByName.get(sKey);
+    if (senderId && !newSenders.some((n) => n.id === senderId)) sendersReused++;
     if (!senderId) {
       senderId = randomUUID();
       const { firstName, lastName } = splitName(senderRaw);
@@ -319,9 +391,49 @@ async function main() {
 
     // Status
     let status: 'PAID' | 'CANCELLED' | 'SYNCED';
-    if (r.Returned === 1) { status = 'CANCELLED'; stats.cancelled++; }
-    else if (r.Delivered === 1) { status = 'PAID'; stats.paid++; }
-    else { status = 'SYNCED'; stats.unpaid++; }
+    if (r.Returned === 1) { status = 'CANCELLED'; }
+    else if (r.Delivered === 1) { status = 'PAID'; }
+    else { status = 'SYNCED'; }
+
+    // Already in the system (any branch)?
+    const look = lookAlikes.get(lookKey(day, senderRaw, receiverName, cad));
+    if (look) {
+      stats.duplicates++;
+      duplicates.push({
+        transAuto: r.TransAuto, day, sender: senderRaw, receiver: receiverName, cad, status,
+        match: `${look.code} (${look.branch}, ${look.status})`,
+      });
+      if (SKIP_DUPLICATES) {
+        stats.skippedDuplicates++;
+        previewRows.push([String(r.TransAuto), day, senderRaw, receiverName, cad.toFixed(2), ghs.toFixed(2), status, mode, momo ?? '', `SKIPPED — matches ${look.code} (${look.branch})`]);
+        continue;
+      }
+    }
+    let resolution: string | null = null;
+    if (look && RESOLVE_DUPLICATES) {
+      const lookOpen = look.status === 'SYNCED' && look.subPayments === 0;
+      if (status === 'SYNCED' && look.status === 'PAID') {
+        status = 'CANCELLED';
+        resolution = `paid at ${look.branch} as ${look.code}`;
+      } else if (status === 'PAID' && lookOpen) {
+        closeElsewhere.push({ id: look.id, code: look.code, branch: look.branch, transAuto: r.TransAuto });
+        resolution = `also recorded at ${look.branch} as ${look.code} — that open copy is closed`;
+      } else if (status === 'PAID' && look.status === 'PAID') {
+        resolution = `also recorded and paid at ${look.branch} as ${look.code}`;
+      } else {
+        resolution = `also recorded at ${look.branch} as ${look.code} (${look.status})`;
+      }
+    }
+    if (status === 'CANCELLED') stats.cancelled++;
+    else if (status === 'PAID') stats.paid++;
+    else {
+      stats.unpaid++;
+      unpaidRows.push({ transAuto: r.TransAuto, day, sender: senderRaw, receiver: receiverName, cad, ghs });
+    }
+    previewRows.push([
+      String(r.TransAuto), day, senderRaw, receiverName, cad.toFixed(2), ghs.toFixed(2), status, mode, momo ?? '',
+      [resolution ?? (look ? `possible duplicate of ${look.code} (${look.branch})` : ''), cad > 0 ? '' : 'non-positive CAD'].filter(Boolean).join('; '),
+    ]);
 
     // Code
     let code = '';
@@ -333,12 +445,15 @@ async function main() {
     if (!code) { stats.codeFail++; continue; }
 
     const note = [
-      `[legacy:${r.TransAuto}]`,
+      markerOf(r.TransAuto),
       `migrated from Petros MoneyRec`,
       r.ReceiptNo ? `receipt ${String(r.ReceiptNo).trim()}` : null,
       r.DeliveredBy ? `paid by ${String(r.DeliveredBy).trim()}` : null,
-      `branch not recorded in source — assigned ${branch.code}`,
+      BRANCH_CODE === 'ACCRA'
+        ? `branch not recorded in source — assigned ${branch.code}`
+        : `from the ${branch.code} branch database`,
       cad > 0 ? null : 'source CAD amount was not positive',
+      resolution,
     ].filter(Boolean).join(' · ');
 
     newTransactions.push({
@@ -379,6 +494,38 @@ async function main() {
   console.log(`\n  status  paid ${stats.paid.toLocaleString()} · cancelled ${stats.cancelled.toLocaleString()} · unpaid ${stats.unpaid.toLocaleString()}`);
   console.log(`  mode    momo ${stats.momo.toLocaleString()} · cash ${stats.cash.toLocaleString()}`);
   console.log(`  flags   non-positive CAD ${stats.badCad} · blank sender ${stats.noName} · skipped ${stats.codeFail}`);
+  console.log(`  senders reused from existing records: ${sendersReused.toLocaleString()} rows`);
+  const sum = (f: (t: Prisma.TransactionCreateManyInput) => unknown) =>
+    newTransactions.reduce((s, t) => s + Number(f(t)), 0);
+  console.log(`  totals  CAD ${sum((t) => t.cadAmount).toLocaleString()} · GHS ${sum((t) => t.ghsAmount).toLocaleString()}`);
+  const dates = newTransactions.map((t) => (t.transactionDate as Date).toISOString().slice(0, 10)).sort();
+  if (dates.length) console.log(`  dates   ${dates[0]} → ${dates[dates.length - 1]}`);
+
+  console.log(`\nLook-alikes already in the system (date + sender + receiver + CAD): ${duplicates.length}` +
+    (SKIP_DUPLICATES ? ' — SKIPPED' : RESOLVE_DUPLICATES ? ' — RESOLVED (see flag column / notes)' : ' — pass --skip-duplicates or --resolve-duplicates'));
+  for (const d of duplicates) {
+    console.log(`  [${d.transAuto}] ${d.day} ${d.sender} → ${d.receiver} CAD ${d.cad} (${d.status}) == ${d.match}`);
+  }
+
+  if (closeElsewhere.length) {
+    console.log(`\nOpen copies elsewhere that will be CLOSED (paid at ${branch.code}): ${closeElsewhere.length}`);
+    for (const c of closeElsewhere) console.log(`  ${c.code} (${c.branch}) ← paid at ${branch.code} as legacy ${c.transAuto}`);
+  }
+
+  const unpaidGhs = unpaidRows.reduce((s, u) => s + u.ghs, 0);
+  console.log(`\nUnpaid (will land as SYNCED, payable at ${branch.code}): ${unpaidRows.length} · GHS ${unpaidGhs.toLocaleString()}` +
+    (FUND_PAYABLE ? ` — PAYABLE-GHS-${branch.id.substring(0, 8)} will be credited with this total` : ' — pass --fund-payable so tellers can pay them'));
+  for (const u of unpaidRows) console.log(`  [${u.transAuto}] ${u.day} ${u.sender} → ${u.receiver} CAD ${u.cad} GHS ${u.ghs}`);
+
+  const csvCell = (v: string) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+  const csvPath = `legacy-preview-${BRANCH_CODE}.csv`;
+  writeFileSync(
+    csvPath,
+    [['old_id', 'date', 'sender', 'receiver', 'cad', 'ghs', 'status', 'mode', 'momo', 'flag'], ...previewRows]
+      .map((r) => r.map(csvCell).join(','))
+      .join('\n')
+  );
+  console.log(`\nEvery row written to ${csvPath}`);
 
   if (!CONFIRM) {
     console.log('\nDry run complete — pass --confirm to write.');
@@ -423,7 +570,109 @@ async function main() {
     },
   });
 
-  console.log('Done. No journal entries or ledger movements were created.');
+  // ── Close open copies elsewhere that this branch actually paid ─────────────
+  for (const c of closeElsewhere) {
+    const res = await prisma.transaction.updateMany({
+      where: { id: c.id, status: 'SYNCED', subPayments: { none: {} } },
+      data: { status: 'CANCELLED' },
+    });
+    if (res.count) {
+      const t = await prisma.transaction.findUnique({ where: { id: c.id }, select: { notes: true } });
+      await prisma.transaction.update({
+        where: { id: c.id },
+        data: { notes: [t?.notes, `Closed: paid at ${branch.code} (${markerOf(c.transAuto)})`].filter(Boolean).join(' · ') },
+      });
+      await prisma.auditLog.create({
+        data: {
+          userId: actor.id, userName: `${actor.firstName} ${actor.lastName}`, userRole: 'SUPER_ADMIN',
+          action: 'CLOSE_DUPLICATE_LEGACY', entity: 'Transaction', entityId: c.id,
+          changes: { code: c.code, branch: c.branch, paidAt: branch.code, legacy: c.transAuto },
+        },
+      });
+      console.log(`  closed ${c.code} (${c.branch}) — paid at ${branch.code}`);
+    }
+  }
+
+  // ── Fund the branch payable for the unpaid rows (once per branch) ──────────
+  if (FUND_PAYABLE) await fundPayable(branch, actor);
+
+  console.log('Done. No journal entries or ledger movements were created' + (FUND_PAYABLE ? ' apart from the branch payable allocation.' : '.'));
+}
+
+async function fundPayable(
+  branch: { id: string; code: string; name: string },
+  actor: { id: string; firstName: string; lastName: string }
+) {
+  const auditKey = `legacy-payable-${branch.code}`;
+  const already = await prisma.auditLog.findFirst({ where: { action: 'LEGACY_PAYABLE_FUNDED', entityId: auditKey } });
+  if (already) { console.log(`  payable already funded for legacy ${branch.code} rows — skipped`); return; }
+
+  const agg = await prisma.transaction.aggregate({
+    where: { receivingPointId: branch.id, status: 'SYNCED', notes: { startsWith: MARKER_PREFIX } },
+    _sum: { ghsAmount: true },
+    _count: true,
+  });
+  const totalGhs = money(Number(agg._sum.ghsAmount ?? 0));
+  if (!(totalGhs > 0)) { console.log('  no unpaid legacy rows — payable not touched'); return; }
+
+  const today = utcDay(new Date());
+  const closed = await prisma.accountingPeriod.findFirst({
+    where: { periodYear: today.getUTCFullYear(), periodMonth: today.getUTCMonth() + 1, status: { not: 'OPEN' } },
+    select: { status: true },
+  });
+  if (closed) throw new Error(`Accounting period ${isoDay(today).slice(0, 7)} is ${closed.status} — cannot fund the payable.`);
+
+  const payableCode = `PAYABLE-GHS-${branch.id.substring(0, 8)}`;
+  await prisma.$transaction(async (tx) => {
+    const equity = await tx.ledgerAccount.findUnique({ where: { accountCode: 'EQUITY-RETAINED-GHS' }, select: { id: true } });
+    if (!equity) throw new Error('Ledger account EQUITY-RETAINED-GHS is missing — run the seed first.');
+    let payable = await tx.ledgerAccount.findUnique({ where: { accountCode: payableCode }, select: { id: true } });
+    if (!payable) {
+      payable = await tx.ledgerAccount.create({
+        data: {
+          accountCode: payableCode,
+          accountName: 'Remittance Payable — GHS',
+          accountType: 'LIABILITY',
+          accountGroup: '4000',
+          accountNumber: '4100',
+          currency: 'GHS',
+          receivingPointId: branch.id,
+          balance: 0,
+          isActive: true,
+        },
+        select: { id: true },
+      });
+    }
+    // SYNC_ALLOCATION — Dr EQUITY-RETAINED-GHS | Cr PAYABLE-GHS-{branch}
+    const journal = await tx.journalEntry.create({
+      data: {
+        journalDate: today,
+        reference: `LEGACY-${branch.code}-UNPAID`,
+        description: `Legacy ${branch.code} unpaid transfers — GHS payable to ${branch.name}`,
+        entryType: 'SYNC_ALLOCATION',
+        status: 'POSTED',
+        receivingPointId: branch.id,
+        createdById: actor.id,
+      },
+      select: { id: true },
+    });
+    await tx.journalLine.createMany({
+      data: [
+        { journalEntryId: journal.id, accountId: equity.id, debit: new Prisma.Decimal(totalGhs.toFixed(2)), credit: new Prisma.Decimal(0), currency: 'GHS', description: 'Head-office funds allocated' },
+        { journalEntryId: journal.id, accountId: payable.id, debit: new Prisma.Decimal(0), credit: new Prisma.Decimal(totalGhs.toFixed(2)), currency: 'GHS', description: 'GHS payable to receiving branch' },
+      ],
+    });
+    await tx.ledgerAccount.update({ where: { id: payable.id }, data: { balance: { increment: totalGhs } } });
+    await tx.ledgerAccount.update({ where: { id: equity.id }, data: { balance: { decrement: totalGhs } } });
+    await tx.auditLog.create({
+      data: {
+        userId: actor.id, userName: `${actor.firstName} ${actor.lastName}`, userRole: 'SUPER_ADMIN',
+        action: 'LEGACY_PAYABLE_FUNDED', entity: 'LedgerAccount', entityId: auditKey,
+        changes: { payableCode, totalGhs, transactions: agg._count, journalId: journal.id },
+      },
+    });
+  });
+  console.log(`  ${payableCode} credited GHS ${totalGhs.toLocaleString()} for ${agg._count} unpaid legacy transfer(s)`);
 }
 
 main()
