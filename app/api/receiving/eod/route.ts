@@ -4,14 +4,17 @@ import { successResponse, errorResponse } from '@/lib/utils/api-response';
 import { getScopedReceivingPointId, requirePermission } from '@/lib/auth/permissions';
 import prisma from '@/lib/db/prisma';
 import { tillsNotZero } from '@/lib/services/till-guards';
+import { isFriday, nextBusinessDate } from '@/lib/utils/business-date';
 
 export const dynamic = 'force-dynamic';
 
 const closeSchema = z.object({
-  date: z.string(), // YYYY-MM-DD
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), // YYYY-MM-DD
   notes: z.string().optional(),
   forceClose: z.boolean().optional(), // allow closing even if not all tellers reconciled
   receivingPointId: z.string().uuid().optional().nullable(),
+  // Required when closing a Friday: does the branch open on Saturday or Monday?
+  fridayNext: z.enum(['SATURDAY', 'MONDAY']).optional(),
 });
 
 // POST /api/receiving/eod — close branch end-of-day
@@ -22,8 +25,15 @@ export async function POST(request: NextRequest) {
     const userId = check.ctx.userId;
 
     const body = await request.json();
-    const { date, notes, forceClose, receivingPointId: requestedReceivingPointId } =
+    const { date, notes, forceClose, fridayNext, receivingPointId: requestedReceivingPointId } =
       closeSchema.parse(body);
+
+    if (isFriday(date) && !fridayNext) {
+      return errorResponse('Choose whether the branch opens on Saturday or Monday after Friday.', 400);
+    }
+    // Branch date after this close: Friday → Saturday/Monday (chosen),
+    // Saturday → Monday (no Sunday trading), otherwise the next day.
+    const nextBusinessDay = nextBusinessDate(date, fridayNext);
     const receivingPointId = getScopedReceivingPointId(
       request,
       requestedReceivingPointId ?? null
@@ -200,7 +210,7 @@ export async function POST(request: NextRequest) {
 
       await tx.receivingPoint.update({
         where: { id: receivingPointId },
-        data: { serverDate: nextDay },
+        data: { serverDate: new Date(nextBusinessDay + 'T00:00:00.000Z') },
       });
 
       return record;
@@ -220,6 +230,8 @@ export async function POST(request: NextRequest) {
           reconciliationsReady: readyReconciliations.length,
           unreconciledTellers: unreconciledTellers.length,
           forceClosed: !!forceClose,
+          nextBusinessDate: nextBusinessDay,
+          ...(fridayNext ? { fridayNext } : {}),
         })),
       },
     });
@@ -229,6 +241,7 @@ export async function POST(request: NextRequest) {
       reconciliationsReady: readyReconciliations.length,
       totalDisbursed: Number(disbursementStats._sum.ghsAmount ?? 0),
       disbursementCount: disbursementStats._count,
+      nextBusinessDate: nextBusinessDay,
     }, 'Branch end-of-day closed successfully');
   } catch (error) {
     console.error('Receiving EOD close error:', error);

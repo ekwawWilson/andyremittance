@@ -5,6 +5,13 @@ import { Card, CardContent } from '@/components/ui/Card';
 import Button from '@/components/ui/Button';
 import { useAuth } from '@/contexts/AuthContext';
 import { REPORT_TABLE_CSS } from '@/lib/utils/export';
+import { FridayNext, isFriday, isSaturday, nextBusinessDate } from '@/lib/utils/business-date';
+
+function longDate(d: string) {
+  return new Date(d + 'T00:00:00.000Z').toLocaleDateString('en-GB', {
+    weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC',
+  });
+}
 
 function fmt(n: number) {
   return Number(n).toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -60,6 +67,7 @@ export default function ReceivingEodPage() {
   const [closing, setClosing] = useState(false);
   const [closeNotes, setCloseNotes] = useState('');
   const [forceClose, setForceClose] = useState(false);
+  const [fridayNext, setFridayNext] = useState<FridayNext | null>(null);
   const [closeError, setCloseError] = useState('');
   const [closeSuccess, setCloseSuccess] = useState('');
 
@@ -144,6 +152,10 @@ export default function ReceivingEodPage() {
       setCloseError('Select a branch before closing EOD.');
       return;
     }
+    if (isFriday(date) && !fridayNext) {
+      setCloseError('Choose whether the branch opens on Saturday or Monday.');
+      return;
+    }
     setClosing(true);
     setCloseError('');
     setCloseSuccess('');
@@ -152,19 +164,22 @@ export default function ReceivingEodPage() {
       notes: closeNotes || undefined,
       forceClose,
       receivingPointId: selectedBranchId,
+      ...(isFriday(date) && fridayNext ? { fridayNext } : {}),
     });
     if (res.success && res.data) {
-      const d = res.data as { totalDisbursed: number; disbursementCount: number; reconciliationsReady: number };
+      const d = res.data;
+      // The server decides the next business date (Friday → chosen day,
+      // Saturday → Monday, otherwise the next day).
+      const nextDate = d.nextBusinessDate ?? addOneDay(date);
       setCloseSuccess(
-        `Branch EOD closed for ${selectedBranch?.name ?? 'the selected branch'}. GHS ${fmt(d.totalDisbursed)} disbursed across ${d.disbursementCount} transaction(s). ${d.reconciliationsReady} reconciliation(s) were ready for close.`
+        `Branch EOD closed for ${selectedBranch?.name ?? 'the selected branch'}. GHS ${fmt(d.totalDisbursed)} disbursed across ${d.disbursementCount} transaction(s). ${d.reconciliationsReady} reconciliation(s) were ready for close. The branch is now on ${longDate(nextDate)}.`
       );
-      // Advance server date display: closed date + 1
-      const nextDate = addOneDay(date);
       setServerDate(nextDate);
       setDate(nextDate);
       setManualDateInput(nextDate);
       setCloseNotes('');
       setForceClose(false);
+      setFridayNext(null);
       setCheckResult(null);
       void fetchHistory(selectedBranchId);
     } else {
@@ -580,6 +595,43 @@ export default function ReceivingEodPage() {
                     />
                   </div>
 
+                  {/* Next business day */}
+                  {isFriday(date) ? (
+                    <div className="p-4 bg-blue-50 border border-blue-200 rounded-xl">
+                      <p className="text-sm font-bold text-blue-900">You are closing Friday. When does the branch open next?</p>
+                      <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {(['SATURDAY', 'MONDAY'] as const).map((opt) => {
+                          const target = nextBusinessDate(date, opt);
+                          return (
+                            <label
+                              key={opt}
+                              className={`flex items-start gap-2 p-3 rounded-lg border cursor-pointer text-sm ${
+                                fridayNext === opt ? 'border-blue-500 bg-white' : 'border-blue-200 bg-blue-50/50'
+                              }`}
+                            >
+                              <input
+                                type="radio"
+                                name="fridayNext"
+                                checked={fridayNext === opt}
+                                onChange={() => setFridayNext(opt)}
+                                className="mt-0.5 text-blue-600 focus:ring-blue-500"
+                              />
+                              <span>
+                                <span className="font-semibold text-gray-900">{opt === 'SATURDAY' ? 'Saturday' : 'Monday'}</span>
+                                <span className="block text-xs text-gray-600">{longDate(target)}</span>
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="p-3 bg-gray-50 border border-gray-200 rounded-xl text-sm text-gray-700">
+                      Next business day: <strong>{longDate(nextBusinessDate(date))}</strong>
+                      {isSaturday(date) && <span className="text-gray-500"> (no trading on Sunday)</span>}
+                    </div>
+                  )}
+
                   {closeError && (
                     <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-red-700 text-sm">{closeError}</div>
                   )}
@@ -588,7 +640,10 @@ export default function ReceivingEodPage() {
                     <Button
                       onClick={handleClose}
                       isLoading={closing}
-                      disabled={!checkResult.canClose && !(forceClose && checkResult.canForceClose)}
+                      disabled={
+                        (!checkResult.canClose && !(forceClose && checkResult.canForceClose)) ||
+                        (isFriday(date) && !fridayNext)
+                      }
                     >
                       <svg className="w-4 h-4 mr-1.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />

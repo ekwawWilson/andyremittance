@@ -383,8 +383,8 @@ class ApiClient {
     return this.request<EodCheckResult>(`/api/receiving/eod/check?${query}`);
   }
 
-  async closeReceivingEod(data: { date: string; notes?: string; forceClose?: boolean; receivingPointId?: string }) {
-    return this.request<{ eodRecord: ReceivingEodRecord; reconciliationsReady: number; totalDisbursed: number; disbursementCount: number }>('/api/receiving/eod', {
+  async closeReceivingEod(data: { date: string; notes?: string; forceClose?: boolean; receivingPointId?: string; fridayNext?: 'SATURDAY' | 'MONDAY' }) {
+    return this.request<{ eodRecord: ReceivingEodRecord; reconciliationsReady: number; totalDisbursed: number; disbursementCount: number; nextBusinessDate: string }>('/api/receiving/eod', {
       method: 'POST',
       body: JSON.stringify(data),
     });
