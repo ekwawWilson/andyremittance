@@ -13,6 +13,9 @@ interface ApiResponse<T> {
   authFailed?: boolean;
 }
 
+/** Most rows a list page loads for one search/date range (see getAllTransactions). */
+export const TRANSACTIONS_FETCH_CAP = 2000;
+
 class ApiClient {
   private token: string | null = null;
 
@@ -179,8 +182,15 @@ class ApiClient {
     limit?: number;
     /** Also return status totals across the whole filtered set, not just this page. */
     includeSummary?: boolean;
+    /** Free text: code, sender/receiver name or phone. Matched in the database. */
+    search?: string;
+    receivingMode?: string;
+    paidByName?: string;
   }) {
     const query = new URLSearchParams();
+    if (params?.search?.trim()) query.set('search', params.search.trim());
+    if (params?.receivingMode) query.set('receivingMode', params.receivingMode);
+    if (params?.paidByName) query.set('paidByName', params.paidByName);
     if (params?.status) query.set('status', params.status);
     if (params?.receivingPointId) query.set('receivingPointId', params.receivingPointId);
     if (params?.senderId) query.set('senderId', params.senderId);
@@ -197,6 +207,50 @@ class ApiClient {
       pagination: Pagination;
       summary?: Array<{ status: string; count: number; ghs: number; cad: number }>;
     }>(`/api/transactions?${query}`);
+  }
+
+  /**
+   * Every transaction matching the filters, fetched page by page, up to `cap`.
+   * Lists that total, export or bulk-select need the whole matching set — one
+   * capped page silently dropped rows. `truncated` says the cap was reached, so
+   * the page can tell the user to narrow the search instead of hiding rows.
+   */
+  async getAllTransactions(
+    params: Omit<NonNullable<Parameters<ApiClient['getTransactions']>[0]>, 'page' | 'limit'>,
+    cap = TRANSACTIONS_FETCH_CAP
+  ) {
+    const PAGE = 200;
+    const first = await this.getTransactions({ ...params, page: 1, limit: PAGE });
+    if (!first.success || !first.data) return { ...first, data: undefined };
+
+    const total = first.data.pagination.total;
+    const pages = Math.ceil(Math.min(total, cap) / PAGE);
+    const rest = pages > 1
+      ? await Promise.all(
+          Array.from({ length: pages - 1 }, (_, i) =>
+            this.getTransactions({ ...params, includeSummary: false, page: i + 2, limit: PAGE })
+          )
+        )
+      : [];
+    const failed = rest.find((r) => !r.success || !r.data);
+    if (failed) return { ...failed, data: undefined };
+
+    // Rows can shift between page requests while tellers are paying; de-duplicate.
+    const seen = new Set<string>();
+    const transactions = [first, ...rest]
+      .flatMap((r) => r.data!.transactions)
+      .filter((t) => (seen.has(t.id) ? false : (seen.add(t.id), true)))
+      .slice(0, cap);
+
+    return {
+      success: true as const,
+      data: {
+        transactions,
+        total,
+        truncated: total > transactions.length,
+        summary: first.data.summary,
+      },
+    };
   }
 
   async getTransaction(id: string) {

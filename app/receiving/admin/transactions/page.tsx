@@ -1,8 +1,12 @@
 'use client';
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { apiClient, Transaction } from '@/lib/api-client';
 import { useAuth } from '@/contexts/AuthContext';
 import { useLatestTransactionDate } from '@/lib/hooks/useLatestTransactionDate';
+import { useDebouncedValue } from '@/lib/hooks/useDebouncedValue';
+import Pagination, { SearchScopeNote } from '@/components/ui/Pagination';
+
+const PAGE_SIZE = 50;
 
 type ActionType = 'FLAGGED' | 'RESTORE';
 
@@ -75,42 +79,48 @@ export default function AdminTransactionsPage() {
 
   const canFlag = user?.permissions?.includes('FLAG_TRANSACTION') ?? false;
 
+  // Search, status and paging all run on the server, so nothing outside the
+  // loaded rows is missed. A search covers ALL dates; the range applies otherwise.
+  const debouncedSearch = useDebouncedValue(search.trim(), 400);
+  const searching = debouncedSearch.length > 0;
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const requestSeq = useRef(0);
+
+  // New search / filters start again from page 1.
+  useEffect(() => { setPage(1); }, [debouncedSearch, statusFilter, from, to]);
+
   const load = useCallback(async () => {
+    const seq = ++requestSeq.current;
     setLoading(true);
     setError('');
     const res = await apiClient.getTransactions({
-      startDate: from,
-      endDate: to,
+      startDate: searching ? undefined : from || undefined,
+      endDate: searching ? undefined : to || undefined,
+      search: debouncedSearch || undefined,
+      status: statusFilter || undefined,
       receivingPointId: user?.receivingPoint?.id || undefined,
-      limit: 200,
+      page,
+      limit: PAGE_SIZE,
       includeSummary: true,
     });
+    if (seq !== requestSeq.current) return; // superseded by a newer request
     if (res.success && res.data) {
       setTransactions(res.data.transactions);
       setStatusTotals(res.data.summary ?? []);
       setTotalCount(res.data.pagination?.total ?? res.data.transactions.length);
+      setTotalPages(Math.max(1, res.data.pagination?.totalPages ?? 1));
     } else {
       setError(res.error ?? 'Failed to load transactions');
     }
     setLoading(false);
-  }, [from, to]);
+  }, [from, to, debouncedSearch, searching, statusFilter, page, user?.receivingPoint?.id]);
 
   useEffect(() => { load(); }, [load]);
 
-  const filtered = transactions.filter((t) => {
-    if (statusFilter && t.status !== statusFilter) return false;
-    if (search) {
-      const q = search.toLowerCase();
-      const senderName = `${t.sender?.firstName ?? ''} ${t.sender?.lastName ?? ''}`.toLowerCase();
-      const receiverName = `${t.receiver?.firstName ?? ''} ${t.receiver?.lastName ?? ''}`.toLowerCase();
-      if (
-        !t.transactionCode.toLowerCase().includes(q) &&
-        !senderName.includes(q) &&
-        !receiverName.includes(q)
-      ) return false;
-    }
-    return true;
-  });
+  // The server already applied every filter; this is the current page.
+  const filtered = transactions;
+  const countFor = (status: string) => statusTotals.find((g) => g.status === status)?.count ?? 0;
 
   const openModal = (tx: Transaction, action: ActionType) => {
     setModalTx(tx);
@@ -209,7 +219,7 @@ export default function AdminTransactionsPage() {
         <div className="flex gap-3 flex-wrap items-center">
           <input
             type="text"
-            placeholder="Search code, sender, receiver…"
+            placeholder="Search code, name or phone — all dates…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             className={`${inputCls} w-64`}
@@ -237,16 +247,18 @@ export default function AdminTransactionsPage() {
         </div>
       </div>
 
+      <SearchScopeNote searching={searching} truncated={false} loaded={0} total={0} />
+
       {/* Table */}
       <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden">
         <div className="px-5 py-3 border-b border-gray-100 flex items-center justify-between">
           <span className="text-sm font-semibold text-gray-700">
-            {loading ? 'Loading…' : `${filtered.length} transaction${filtered.length !== 1 ? 's' : ''}`}
+            {loading ? 'Loading…' : `${totalCount.toLocaleString()} transaction${totalCount !== 1 ? 's' : ''}`}
           </span>
           <div className="flex gap-2 text-xs">
             {['VOID', 'FLAGGED'].map((s) => (
               <span key={s} className={`px-2 py-0.5 rounded-md font-semibold ${STATUS_STYLES[s]}`}>
-                {filtered.filter((t) => t.status === s).length} {STATUS_LABELS[s]}
+                {countFor(s)} {STATUS_LABELS[s]}
               </span>
             ))}
           </div>
@@ -257,7 +269,9 @@ export default function AdminTransactionsPage() {
             <div className="animate-spin rounded-full h-7 w-7 border-2 border-emerald-600 border-t-transparent" />
           </div>
         ) : filtered.length === 0 ? (
-          <div className="py-16 text-center text-gray-400 text-sm">No transactions found</div>
+          <div className="py-16 text-center text-gray-400 text-sm">
+            {searching ? `No transactions match "${debouncedSearch}" on any date` : 'No transactions found'}
+          </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
@@ -345,6 +359,14 @@ export default function AdminTransactionsPage() {
                 })}
               </tbody>
             </table>
+            <Pagination
+              className="px-5 py-3 border-t border-gray-100"
+              page={page}
+              totalPages={totalPages}
+              totalItems={totalCount}
+              pageSize={PAGE_SIZE}
+              onPageChange={setPage}
+            />
           </div>
         )}
       </div>

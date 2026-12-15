@@ -1,5 +1,5 @@
 'use client';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { apiClient, Transaction, Notification, SubPayment, CarriedFromTransfer, TransactionReceiver, TillStatus } from '@/lib/api-client';
 import { TransactionStatusBadge } from '@/components/ui/Badge';
 import Button from '@/components/ui/Button';
@@ -10,6 +10,9 @@ import { useLatestTransactionDate } from '@/lib/hooks/useLatestTransactionDate';
 import { printReceipt, printMultiReceiverReceipt } from '@/lib/print-receipt';
 import { exportToExcel, exportToPDF, SummaryItem } from '@/lib/utils/export';
 import { fmtGHS } from '@/lib/utils/format';
+import Pagination, { SearchScopeNote } from '@/components/ui/Pagination';
+import { useDebouncedValue } from '@/lib/hooks/useDebouncedValue';
+import { useClientPagination } from '@/lib/hooks/useClientPagination';
 
 /**
  * Where the money is actually going.  Rendered under the Mode badge on desktop
@@ -382,20 +385,34 @@ export default function PendingPaymentsPage() {
     setDateTo(latestDate);
   }, [latestDate, serverDateLoading, latestLoading]);
 
+  // Search runs in the database across ALL dates (a customer can turn up with a
+  // code from any day); the date range applies only when nothing is typed.
+  const debouncedSearch = useDebouncedValue(search.trim(), 400);
+  const searching = debouncedSearch.length > 0;
+  const [matchTotal, setMatchTotal] = useState(0);
+  const [truncated, setTruncated] = useState(false);
+  const requestSeq = useRef(0);
+
   const fetchPending = async () => {
+    const seq = ++requestSeq.current;
     setIsLoading(true);
     // If the user has no receiving point (e.g. SUPER_ADMIN), fetch all branches
     const [txRes, tillRes] = await Promise.all([
-      apiClient.getTransactions({
+      apiClient.getAllTransactions({
         status: 'SYNCED,PARTIAL_PAYMENT',
         receivingPointId: user?.receivingPoint?.id || undefined,
-        startDate: dateFrom || undefined,
-        endDate: dateTo || undefined,
-        limit: 200,
+        search: debouncedSearch || undefined,
+        startDate: searching ? undefined : dateFrom || undefined,
+        endDate: searching ? undefined : dateTo || undefined,
       }),
       isTeller ? apiClient.getTillStatus() : Promise.resolve(null),
     ]);
-    if (txRes.success && txRes.data) setTransactions(txRes.data.transactions);
+    if (seq !== requestSeq.current) return; // a newer search has started
+    if (txRes.success && txRes.data) {
+      setTransactions(txRes.data.transactions);
+      setMatchTotal(txRes.data.total);
+      setTruncated(txRes.data.truncated);
+    }
     if (tillRes && tillRes.success && tillRes.data) setTillStatus(tillRes.data);
     setIsLoading(false);
   };
@@ -412,7 +429,7 @@ export default function PendingPaymentsPage() {
 
   useEffect(() => {
     if (user) { fetchPending(); fetchNotifications(); }
-  }, [user, dateFrom, dateTo]);
+  }, [user, dateFrom, dateTo, debouncedSearch]);
 
   // Poll notifications every 30 seconds so tellers see new arrivals without a manual refresh.
   useEffect(() => {
@@ -676,7 +693,7 @@ export default function PendingPaymentsPage() {
       'Pending Payments',
       exportCols.map((c) => c.label),
       rows,
-      `Period: ${dateFrom}${dateTo !== dateFrom ? ` to ${dateTo}` : ''}`,
+      searching ? `Search: ${debouncedSearch.replace(/[<>&"]/g, '')} (all dates)` : `Period: ${dateFrom}${dateTo !== dateFrom ? ` to ${dateTo}` : ''}`,
       summary
     );
   };
@@ -689,23 +706,24 @@ export default function PendingPaymentsPage() {
       'Pending Payments',
       exportCols.map((c) => c.label),
       rows,
-      `pending-payments-${dateFrom}${dateTo !== dateFrom ? `-to-${dateTo}` : ''}`,
+      searching ? `pending-payments-search-${debouncedSearch.replace(/[^\w-]+/g, '_')}` : `pending-payments-${dateFrom}${dateTo !== dateFrom ? `-to-${dateTo}` : ''}`,
       summary
     );
   };
 
+  // Text search is done by the server (see fetchPending); these narrow what it returned.
   const filtered = transactions.filter((t) => {
-    const q = search.toLowerCase();
-    const matchSearch = !q || (
-      t.transactionCode.toLowerCase().includes(q) ||
-      `${t.receiver?.firstName} ${t.receiver?.lastName}`.toLowerCase().includes(q) ||
-      `${t.sender?.firstName} ${t.sender?.lastName}`.toLowerCase().includes(q) ||
-      (t.receiver?.phone || '').includes(q)
-    );
     const matchMode = !modeFilter || t.receivingMode === modeFilter;
     const matchCodeType = !codeTypeFilter || t.codeType === codeTypeFilter;
-    return matchSearch && matchMode && matchCodeType;
+    return matchMode && matchCodeType;
   });
+
+  // Rows are paged; branch totals, exports and select-all still cover every match.
+  const pager = useClientPagination(
+    filtered,
+    `${debouncedSearch}|${dateFrom}|${dateTo}|${modeFilter}|${codeTypeFilter}`
+  );
+  const pageIds = new Set(pager.pageItems.map((t) => t.id));
 
   // Multi-receiver transactions cannot be bulk-disbursed — exclude from checkbox selection
   const isBulkEligible = (t: Transaction) =>
@@ -940,7 +958,7 @@ export default function PendingPaymentsPage() {
             </svg>
             <input
               type="text"
-              placeholder="Search by code, name, or phone…"
+              placeholder="Search by code, name or phone — all dates…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="w-full pl-10 pr-3 py-2.5 border border-gray-200 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 focus:border-transparent focus:outline-none transition-shadow"
@@ -984,6 +1002,8 @@ export default function PendingPaymentsPage() {
         </div>
       </div>
 
+      <SearchScopeNote searching={searching} truncated={truncated} loaded={transactions.length} total={matchTotal} />
+
       {/* Content */}
       {isLoading ? (
         <div className="flex items-center justify-center h-48 bg-white rounded-2xl border border-gray-100 shadow-sm">
@@ -1004,8 +1024,17 @@ export default function PendingPaymentsPage() {
               <div className="w-16 h-16 rounded-2xl bg-emerald-50 flex items-center justify-center mx-auto mb-4">
                 <svg className="w-8 h-8 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M5 13l4 4L19 7" /></svg>
               </div>
-              <p className="text-gray-700 font-semibold">All caught up!</p>
-              <p className="text-gray-400 text-sm mt-1">No pending payments at this time.</p>
+              {searching ? (
+                <>
+                  <p className="text-gray-700 font-semibold">No pending transfer matches &ldquo;{debouncedSearch}&rdquo;</p>
+                  <p className="text-gray-400 text-sm mt-1">Searched every date. It may already be paid — check Disbursements.</p>
+                </>
+              ) : (
+                <>
+                  <p className="text-gray-700 font-semibold">All caught up!</p>
+                  <p className="text-gray-400 text-sm mt-1">No pending payments at this time.</p>
+                </>
+              )}
             </>
           )}
         </div>
@@ -1025,6 +1054,9 @@ export default function PendingPaymentsPage() {
           )}
 
           {grouped.map(({ branchName, branchId, transactions: branchTxs }) => {
+            // Only this page's rows are drawn; the header still totals the whole branch.
+            const branchPageTxs = branchTxs.filter((t) => pageIds.has(t.id));
+            if (branchPageTxs.length === 0) return null;
             const isCollapsed = collapsed.has(branchId);
             const branchTotal = branchTxs.reduce((s, t) => s + pendingAmount(t), 0);
             const eligibleBranchTxs = branchTxs.filter(isBulkEligible);
@@ -1076,7 +1108,7 @@ export default function PendingPaymentsPage() {
                   <>
                     {/* ── Mobile card list (hidden sm+) ─────────────────────── */}
                     <div className="sm:hidden divide-y divide-gray-100">
-                      {branchTxs.map((t) => {
+                      {branchPageTxs.map((t) => {
                         const age = txAge(t.createdAt);
                         const isMulti = t.receiversDeferred || (t.transactionReceivers && t.transactionReceivers.length > 0);
                         return (
@@ -1195,7 +1227,7 @@ export default function PendingPaymentsPage() {
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-gray-50">
-                          {branchTxs.map((t) => (
+                          {branchPageTxs.map((t) => (
                             <tr key={t.id} className={`transition-colors ${selected.has(t.id) ? 'bg-emerald-50/60' : 'hover:bg-gray-50/60'}`}>
                               {isTeller && (
                                 <td className="py-4 px-4">
@@ -1344,6 +1376,15 @@ export default function PendingPaymentsPage() {
               </span>
             </div>
           )}
+
+          <Pagination
+            className="px-1"
+            page={pager.page}
+            totalPages={pager.totalPages}
+            totalItems={pager.totalItems}
+            pageSize={pager.pageSize}
+            onPageChange={pager.setPage}
+          />
         </div>
       )}
 

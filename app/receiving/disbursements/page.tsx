@@ -1,5 +1,5 @@
 'use client';
-import { useEffect, useState, useMemo } from 'react';
+import { useEffect, useState, useMemo, useRef } from 'react';
 import { apiClient, Transaction, SubPayment } from '@/lib/api-client';
 import { Card, CardContent } from '@/components/ui/Card';
 import Button from '@/components/ui/Button';
@@ -9,6 +9,9 @@ import { useLatestTransactionDate } from '@/lib/hooks/useLatestTransactionDate';
 import { printReceipt } from '@/lib/print-receipt';
 import Modal from '@/components/ui/Modal';
 import { REPORT_TABLE_CSS, exportToExcel, type SummaryItem } from '@/lib/utils/export';
+import Pagination, { SearchScopeNote } from '@/components/ui/Pagination';
+import { useDebouncedValue } from '@/lib/hooks/useDebouncedValue';
+import { useClientPagination } from '@/lib/hooks/useClientPagination';
 
 function fmt(n: number) {
   return n.toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -164,23 +167,37 @@ export default function DisbursementsPage() {
   const toggleExpand = (id: string) =>
     setExpanded((prev) => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; });
 
+  // Search runs in the database across ALL dates; the date range applies only
+  // when nothing is typed. Every match is loaded so totals and exports are whole.
+  const debouncedSearch = useDebouncedValue(searchQuery.trim(), 400);
+  const searching = debouncedSearch.length > 0;
+  const [matchTotal, setMatchTotal] = useState(0);
+  const [truncated, setTruncated] = useState(false);
+  const requestSeq = useRef(0);
+
   const fetchDisbursements = () => {
+    const seq = ++requestSeq.current;
     setIsLoading(true);
-    apiClient.getTransactions({
+    apiClient.getAllTransactions({
       status: 'PAID,PARTIAL_PAYMENT',
       receivingPointId: user?.receivingPoint?.id,
-      startDate: dateFrom || undefined,
-      endDate: dateTo || undefined,
-      limit: 500,
+      search: debouncedSearch || undefined,
+      startDate: searching ? undefined : dateFrom || undefined,
+      endDate: searching ? undefined : dateTo || undefined,
     }).then((res) => {
-      if (res.success && res.data) setTransactions(res.data.transactions);
+      if (seq !== requestSeq.current) return; // a newer search has started
+      if (res.success && res.data) {
+        setTransactions(res.data.transactions);
+        setMatchTotal(res.data.total);
+        setTruncated(res.data.truncated);
+      }
       setIsLoading(false);
     });
   };
 
   useEffect(() => {
     if (user) fetchDisbursements();
-  }, [user, dateFrom, dateTo]);
+  }, [user, dateFrom, dateTo, debouncedSearch]);
 
   // Teller list for filter
   const tellerNames = useMemo(() => {
@@ -194,16 +211,14 @@ export default function DisbursementsPage() {
       if (tellerFilter && t.paidByName !== tellerFilter) return false;
       if (modeFilter && t.receivingMode !== modeFilter) return false;
       if (codeTypeFilter && t.codeType !== codeTypeFilter) return false;
-      if (searchQuery) {
-        const q = searchQuery.toLowerCase();
-        const senderName = `${t.sender?.firstName ?? ''} ${t.sender?.lastName ?? ''}`.toLowerCase();
-        const receiverName = `${t.receiver?.firstName ?? ''} ${t.receiver?.lastName ?? ''}`.toLowerCase();
-        const code = (t.transactionCode ?? '').toLowerCase();
-        if (!senderName.includes(q) && !receiverName.includes(q) && !code.includes(q)) return false;
-      }
       return true;
     });
-  }, [transactions, tellerFilter, modeFilter, codeTypeFilter, searchQuery]);
+  }, [transactions, tellerFilter, modeFilter, codeTypeFilter]);
+
+  const pager = useClientPagination(
+    filtered,
+    `${debouncedSearch}|${dateFrom}|${dateTo}|${tellerFilter}|${modeFilter}|${codeTypeFilter}`
+  );
 
   // For partial-payment transactions, the disbursed amount is the sum of sub-payments,
   // not the full ghsAmount. For PAID transactions with sub-payments use sub-payment totals too.
@@ -252,7 +267,7 @@ export default function DisbursementsPage() {
       'Disbursements',
       exportCols.map((c) => c.label),
       filtered.map((t) => exportCols.map((c) => cellValue(t, c.key))),
-      `disbursements-${dateFrom}${dateTo !== dateFrom ? `-to-${dateTo}` : ''}`,
+      searching ? `disbursements-search-${debouncedSearch.replace(/[^\w-]+/g, '_')}` : `disbursements-${dateFrom}${dateTo !== dateFrom ? `-to-${dateTo}` : ''}`,
       summary
     );
   };
@@ -299,7 +314,7 @@ export default function DisbursementsPage() {
       <h1>Disbursements Report</h1>
       <p class="meta">
         Branch: <strong>${user?.receivingPoint?.name || '—'}</strong> &nbsp;|&nbsp;
-        Period: <strong>${dateFrom}${dateTo !== dateFrom ? ' to ' + dateTo : ''}</strong> &nbsp;|&nbsp;
+        ${searching ? `Search: <strong>${debouncedSearch.replace(/[<>&"]/g, '')}</strong> (all dates)` : `Period: <strong>${dateFrom}${dateTo !== dateFrom ? ' to ' + dateTo : ''}</strong>`} &nbsp;|&nbsp;
         Generated: ${new Date().toLocaleString('en-GH')}
         ${tellerFilter ? ` &nbsp;|&nbsp; Teller: <strong>${tellerFilter}</strong>` : ''}
         ${modeFilter ? ` &nbsp;|&nbsp; Mode: <strong>${modeFilter}</strong>` : ''}
@@ -427,7 +442,7 @@ export default function DisbursementsPage() {
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search code, sender, receiver…"
+              placeholder="Search code, sender, receiver or phone — all dates…"
               className="w-full px-3 py-2.5 border border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 focus:outline-none"
             />
             {/* Dropdowns + dates — wrap on mobile */}
@@ -490,6 +505,8 @@ export default function DisbursementsPage() {
         />
       </div>
 
+      <SearchScopeNote searching={searching} truncated={truncated} loaded={transactions.length} total={matchTotal} />
+
       {/* Transactions list */}
       <Card>
         <CardContent>
@@ -501,7 +518,7 @@ export default function DisbursementsPage() {
             <>
               {/* ── Mobile card list (hidden sm+) ──────────────────────────── */}
               <div className="sm:hidden divide-y divide-gray-100 -mx-4">
-                {filtered.map((t) => {
+                {pager.pageItems.map((t) => {
                   const isPartial = t.status === 'PARTIAL_PAYMENT';
                   const disbursed = disbursedAmount(t);
                   const total = payableGHS(t);
@@ -600,7 +617,7 @@ export default function DisbursementsPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {filtered.map((t) => {
+                    {pager.pageItems.map((t) => {
                       const subs = t.subPayments ?? [];
                       const hasPartials = subs.length > 0;
                       const isPartial = t.status === 'PARTIAL_PAYMENT';
@@ -743,6 +760,14 @@ export default function DisbursementsPage() {
                   </tfoot>
                 </table>
               </div>
+              <Pagination
+                className="mt-4 pt-3 border-t border-gray-100"
+                page={pager.page}
+                totalPages={pager.totalPages}
+                totalItems={pager.totalItems}
+                pageSize={pager.pageSize}
+                onPageChange={pager.setPage}
+              />
             </>
           ) : (
             <div className="text-center py-12">
@@ -750,7 +775,7 @@ export default function DisbursementsPage() {
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M17 9V7a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2m2 4h10a2 2 0 002-2v-6a2 2 0 00-2-2H9a2 2 0 00-2 2v6a2 2 0 002 2zm7-5a2 2 0 11-4 0 2 2 0 014 0z" />
               </svg>
               <p className="text-sm text-gray-500 font-medium">
-                {hasActiveFilter ? 'No disbursements match the active filters' : 'No disbursements for this period'}
+                {searching ? `No disbursements match "${debouncedSearch}" on any date` : hasActiveFilter ? 'No disbursements match the active filters' : 'No disbursements for this period'}
               </p>
               {hasActiveFilter && (
                 <button onClick={() => { setTellerFilter(''); setModeFilter(''); setSearchQuery(''); }}

@@ -4,7 +4,8 @@ import { successResponse, errorResponse } from '@/lib/utils/api-response';
 import { getScopedReceivingPointId, requirePermission } from '@/lib/auth/permissions';
 import { TransactionService } from '@/lib/services/transaction.service';
 import prisma from '@/lib/db/prisma';
-import { Prisma, TransactionStatus } from '@prisma/client';
+import { Prisma, ReceivingMode, TransactionStatus } from '@prisma/client';
+import { buildTransactionSearch } from '@/lib/utils/transaction-search';
 
 export const dynamic = 'force-dynamic';
 
@@ -59,6 +60,9 @@ export async function GET(request: NextRequest) {
     const receiverId = searchParams.get('receiverId');
     let createdById = searchParams.get('createdById');
     const codeType = searchParams.get('codeType');
+    const search = searchParams.get('search');
+    const receivingMode = searchParams.get('receivingMode');
+    const paidByName = searchParams.get('paidByName');
     const userReceivingPointId = request.headers.get('x-receiving-point-id');
     const receivingPointId = getScopedReceivingPointId(request, requestedReceivingPointId);
 
@@ -89,11 +93,16 @@ export async function GET(request: NextRequest) {
         createdById = null;
       }
     }
-    if (transactionCode) where.transactionCode = { contains: transactionCode };
+    if (transactionCode) where.transactionCode = { contains: transactionCode, mode: 'insensitive' };
     if (senderId) where.senderId = senderId;
     if (receiverId) where.receiverId = receiverId;
     if (createdById) where.createdById = createdById;
     if (codeType) where.codeType = codeType as Prisma.EnumTransactionCodeTypeFilter;
+    if (receivingMode && receivingMode in ReceivingMode) where.receivingMode = receivingMode as ReceivingMode;
+    if (paidByName) where.paidByName = paidByName;
+
+    const searchFilter = buildTransactionSearch(search);
+    if (searchFilter) where.AND = [searchFilter];
 
     // Apply sending-agent visibility rule AFTER where.status is built so the AND
     // correctly intersects any user-supplied status filter with the visibility rule:

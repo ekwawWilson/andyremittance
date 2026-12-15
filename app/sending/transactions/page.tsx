@@ -10,6 +10,10 @@ import Modal from '@/components/ui/Modal';
 import TransactionReceipt from '@/components/ui/TransactionReceipt';
 import { fmtCAD, fmtGHS, buildWhatsAppText } from '@/lib/utils/format';
 import { useLatestTransactionDate } from '@/lib/hooks/useLatestTransactionDate';
+import { useDebouncedValue } from '@/lib/hooks/useDebouncedValue';
+import Pagination, { SearchScopeNote } from '@/components/ui/Pagination';
+
+const PAGE_SIZE = 50;
 
 export default function TransactionsPage() {
   const { user } = useAuth();
@@ -39,31 +43,44 @@ export default function TransactionsPage() {
   const canViewAll = user?.permissions?.includes('VIEW_ALL_TRANSACTIONS');
   const canReprint = user?.permissions?.includes('REPRINT_RECEIPT');
 
+  // Search and paging run on the server. A search covers ALL dates; the date
+  // range applies only when nothing is typed.
+  const debouncedSearch = useDebouncedValue(search.trim(), 400);
+  const searching = debouncedSearch.length > 0;
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const [totalCount, setTotalCount] = useState(0);
+  const requestSeq = useRef(0);
+
+  // New search / filters start again from page 1.
+  useEffect(() => { setPage(1); }, [debouncedSearch, status, ownOnly, startDate, endDate]);
+
   const doFetch = useCallback(async () => {
+    const seq = ++requestSeq.current;
     setIsLoading(true);
     const params: Parameters<typeof apiClient.getTransactions>[0] = {
       status: status || undefined,
-      startDate: startDate || undefined,
-      endDate: endDate || undefined,
+      startDate: searching ? undefined : startDate || undefined,
+      endDate: searching ? undefined : endDate || undefined,
+      search: debouncedSearch || undefined,
+      page,
+      limit: PAGE_SIZE,
     };
     if (ownOnly && canViewAll) params.createdById = user?.id;
     const res = await apiClient.getTransactions(params);
-    if (res.success && res.data) setTransactions(res.data.transactions);
+    if (seq !== requestSeq.current) return; // superseded by a newer request
+    if (res.success && res.data) {
+      setTransactions(res.data.transactions);
+      setTotalCount(res.data.pagination.total);
+      setTotalPages(Math.max(1, res.data.pagination.totalPages));
+    }
     setIsLoading(false);
-  }, [status, ownOnly, startDate, endDate, user]);
+  }, [status, ownOnly, startDate, endDate, user, debouncedSearch, searching, page]);
 
   useEffect(() => { doFetch(); }, [doFetch]);
 
-  const filtered = search
-    ? transactions.filter((t) => {
-        const q = search.toLowerCase();
-        return (
-          t.transactionCode.toLowerCase().includes(q) ||
-          `${t.sender?.firstName} ${t.sender?.lastName}`.toLowerCase().includes(q) ||
-          `${t.receiver?.firstName} ${t.receiver?.lastName}`.toLowerCase().includes(q)
-        );
-      })
-    : transactions;
+  // The server already applied the search and filters; this is the current page.
+  const filtered = transactions;
 
   // ── Edit modal ────────────────────────────────────────────────────────────
   const [editTx, setEditTx] = useState<Transaction | null>(null);
@@ -294,7 +311,7 @@ export default function TransactionsPage() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-lg font-semibold text-gray-900">Transactions</h1>
-          <p className="text-sm text-gray-400 mt-0.5">{filtered.length} result{filtered.length !== 1 ? 's' : ''}</p>
+          <p className="text-sm text-gray-400 mt-0.5">{totalCount.toLocaleString()} result{totalCount !== 1 ? 's' : ''}</p>
         </div>
         <div className="flex gap-2 shrink-0">
           {canSync && (
@@ -334,7 +351,7 @@ export default function TransactionsPage() {
             <svg className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
             </svg>
-            <input type="text" placeholder="Search code, sender, receiver…" value={search} onChange={(e) => setSearch(e.target.value)}
+            <input type="text" placeholder="Search code, name or phone — all dates…" value={search} onChange={(e) => setSearch(e.target.value)}
               className="w-full pl-10 pr-3 py-2.5 border border-gray-200 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:border-transparent focus:outline-none transition-shadow" />
           </div>
           {/* Dropdowns + date range */}
@@ -371,6 +388,8 @@ export default function TransactionsPage() {
           Pending and Partial transactions shown are yours only. Synced and paid transactions are visible to all agents.
         </div>
       )}
+
+      <SearchScopeNote searching={searching} truncated={false} loaded={0} total={0} />
 
       {/* Transactions list */}
       <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
@@ -544,10 +563,20 @@ export default function TransactionsPage() {
                 </tbody>
               </table>
             </div>
+            <Pagination
+              className="px-4 py-3 border-t border-gray-100"
+              page={page}
+              totalPages={totalPages}
+              totalItems={totalCount}
+              pageSize={PAGE_SIZE}
+              onPageChange={setPage}
+            />
           </>
         ) : (
           <div className="py-16 text-center">
-            <p className="text-sm text-gray-500">No transactions found</p>
+            <p className="text-sm text-gray-500">
+              {searching ? `No transactions match "${debouncedSearch}" on any date` : 'No transactions found'}
+            </p>
             <p className="text-xs text-gray-400 mt-1">Try adjusting your filters</p>
           </div>
         )}
