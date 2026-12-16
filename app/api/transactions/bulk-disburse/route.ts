@@ -7,9 +7,14 @@ import prisma from '@/lib/db/prisma';
 
 export const dynamic = 'force-dynamic';
 
+// The page sends large selections in batches (BULK_DISBURSE_BATCH in the
+// client); this is only an upper bound per request.
 const bulkSchema = z.object({
   transactionIds: z.array(z.string().uuid()).min(1).max(50),
 });
+
+// A request may run for a while: payments go one at a time (see below).
+export const maxDuration = 120;
 
 const transactionService = new TransactionService();
 
@@ -47,44 +52,43 @@ export async function POST(request: NextRequest) {
     const blockedIds = new Set(multiReceiverTxs.map((t) => t.id));
     const eligibleIds = transactionIds.filter((id) => !blockedIds.has(id));
 
-    // Run all disbursements in parallel. Each markAsPaid is internally atomic.
-    // A failure in one does not block the others.
-    const settled = await Promise.allSettled(
-      eligibleIds.map((id) =>
-        transactionService.markAsPaid(id, userId, tellerName, receivingPointId)
-      )
-    );
-
+    // Pay one at a time. Every payment by this teller locks the same till row,
+    // so running them in parallel gained nothing: each one held a pooled DB
+    // connection while queueing on that lock, the pool ran dry, and everything
+    // past roughly the 20th selection failed. In sequence each takes ~1 s and
+    // none starves. Each markAsPaid is atomic; one failure does not stop the rest.
     const succeededIds: string[] = [];
     const failedItems: Array<{ id: string; error: string }> = [];
 
-    settled.forEach((result, idx) => {
-      const id = eligibleIds[idx];
-      if (result.status === 'fulfilled') {
+    for (const id of eligibleIds) {
+      try {
+        await transactionService.markAsPaid(id, userId, tellerName, receivingPointId);
         succeededIds.push(id);
-      } else {
-        failedItems.push({
-          id,
-          error: result.reason instanceof Error ? result.reason.message : 'Failed',
-        });
+      } catch (error) {
+        failedItems.push({ id, error: error instanceof Error ? error.message : 'Failed' });
       }
-    });
+    }
 
     // Add blocked multi-receiver transactions as explicit failures
     blockedIds.forEach((id) => {
       failedItems.push({ id, error: 'Multi-receiver — use Multi-Disburse action' });
     });
 
-    // Write all audit entries in a single batch instead of N round-trips
-    if (succeededIds.length > 0) {
-      await prisma.auditLog.createMany({
-        data: succeededIds.map((id) => ({
+    // markAsPaid already writes a MARK_TRANSACTION_PAID entry per payment; one
+    // summary entry records that they were paid as a bulk batch.
+    if (succeededIds.length > 0 || failedItems.length > 0) {
+      await prisma.auditLog.create({
+        data: {
           userId,
           userName: tellerName,
-          action: 'MARK_TRANSACTION_PAID',
+          action: 'BULK_DISBURSE',
           entity: 'Transaction',
-          entityId: id,
-        })),
+          entityId: succeededIds[0] ?? failedItems[0].id,
+          changes: JSON.parse(JSON.stringify({
+            succeeded: succeededIds,
+            failed: failedItems,
+          })),
+        },
       });
     }
 

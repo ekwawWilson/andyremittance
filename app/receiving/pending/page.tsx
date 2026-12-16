@@ -348,7 +348,12 @@ export default function PendingPaymentsPage() {
   const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
   const [bulkConfirmed, setBulkConfirmed] = useState(false);
   const [bulkSubmitting, setBulkSubmitting] = useState(false);
-  const [bulkResult, setBulkResult] = useState<{ succeeded: number; failed: number } | null>(null);
+  const [bulkResult, setBulkResult] = useState<{
+    succeeded: number;
+    failed: number;
+    failures: Array<{ code: string; error: string }>;
+  } | null>(null);
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
 
   const [subPayTx, setSubPayTx] = useState<Transaction | null>(null);
   const [subPayments, setSubPayments] = useState<SubPayment[]>([]);
@@ -490,17 +495,43 @@ export default function PendingPaymentsPage() {
     setPayingId(null);
   };
 
+  // Large selections go in batches so no single request runs long enough to
+  // time out; the server pays each batch one transfer at a time.
+  const BULK_DISBURSE_BATCH = 20;
+
   const handleBulkDisburse = async () => {
+    const ids = Array.from(selected);
+    const codeOf = new Map(transactions.map((t) => [t.id, t.transactionCode]));
+    let succeeded = 0;
+    const failures: Array<{ code: string; error: string }> = [];
+
     setBulkSubmitting(true);
-    const res = await apiClient.bulkDisburse(Array.from(selected));
-    if (res.success && res.data) {
-      setBulkResult({ succeeded: res.data.succeeded, failed: res.data.failed });
-      setSelected(new Set());
-      fetchPending();
+    setBulkResult(null);
+    setBulkProgress({ done: 0, total: ids.length });
+
+    for (let i = 0; i < ids.length; i += BULK_DISBURSE_BATCH) {
+      const batch = ids.slice(i, i + BULK_DISBURSE_BATCH);
+      const res = await apiClient.bulkDisburse(batch);
+      if (res.success && res.data) {
+        succeeded += res.data.succeeded;
+        res.data.results
+          .filter((r) => !r.success)
+          .forEach((r) => failures.push({ code: codeOf.get(r.id) ?? r.id, error: r.error ?? 'Failed' }));
+      } else {
+        // The whole request failed (network, timeout): none of this batch is
+        // confirmed paid. The list refresh below shows what actually went through.
+        batch.forEach((id) => failures.push({ code: codeOf.get(id) ?? id, error: res.error ?? 'Request failed' }));
+      }
+      setBulkProgress({ done: Math.min(i + batch.length, ids.length), total: ids.length });
     }
+
+    setBulkResult({ succeeded, failed: failures.length, failures });
+    setSelected(new Set());
+    setBulkProgress(null);
     setBulkSubmitting(false);
     setBulkConfirmOpen(false);
     setBulkConfirmed(false);
+    fetchPending();
   };
 
   const openSubPay = async (t: Transaction) => {
@@ -920,7 +951,15 @@ export default function PendingPaymentsPage() {
         <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 text-sm flex items-center justify-between">
           <div className="flex items-center gap-2">
             <svg className="w-4 h-4 text-emerald-600 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" /></svg>
-            <span>{bulkResult.succeeded} disbursed{bulkResult.failed > 0 ? `, ${bulkResult.failed} failed` : ' successfully'}.</span>
+            <span>
+              {bulkResult.succeeded} disbursed{bulkResult.failed > 0 ? `, ${bulkResult.failed} failed` : ' successfully'}.
+              {bulkResult.failures.length > 0 && (
+                <span className="block mt-1 text-xs text-red-700">
+                  {bulkResult.failures.slice(0, 10).map((f) => `${f.code}: ${f.error}`).join(' · ')}
+                  {bulkResult.failures.length > 10 && ` · and ${bulkResult.failures.length - 10} more`}
+                </span>
+              )}
+            </span>
           </div>
           <button onClick={() => setBulkResult(null)} className="text-emerald-600 hover:text-emerald-800 text-xs font-medium underline">Dismiss</button>
         </div>
@@ -1816,7 +1855,7 @@ export default function PendingPaymentsPage() {
       {/* Bulk disburse confirmation */}
       <Modal
         isOpen={bulkConfirmOpen}
-        onClose={() => { setBulkConfirmOpen(false); setBulkConfirmed(false); }}
+        onClose={() => { if (bulkSubmitting) return; setBulkConfirmOpen(false); setBulkConfirmed(false); }}
         title={`Bulk Disburse ${selected.size} Transaction${selected.size !== 1 ? 's' : ''}`}
         size="sm"
       >
@@ -1845,8 +1884,21 @@ export default function PendingPaymentsPage() {
             </span>
           </label>
 
+          {bulkProgress && (
+            <div className="space-y-1.5">
+              <div className="flex justify-between text-xs text-gray-600">
+                <span>Disbursing… keep this page open</span>
+                <span className="font-semibold">{bulkProgress.done} of {bulkProgress.total}</span>
+              </div>
+              <div className="h-2 rounded-full bg-gray-100 overflow-hidden">
+                <div className="h-full bg-emerald-500 transition-all"
+                  style={{ width: `${bulkProgress.total ? (bulkProgress.done / bulkProgress.total) * 100 : 0}%` }} />
+              </div>
+            </div>
+          )}
+
           <div className="flex justify-end gap-3">
-            <Button variant="secondary" onClick={() => { setBulkConfirmOpen(false); setBulkConfirmed(false); }}>Cancel</Button>
+            <Button variant="secondary" disabled={bulkSubmitting} onClick={() => { setBulkConfirmOpen(false); setBulkConfirmed(false); }}>Cancel</Button>
             <Button onClick={handleBulkDisburse} isLoading={bulkSubmitting} disabled={!bulkConfirmed}
               className="bg-emerald-600 hover:bg-emerald-700">
               Confirm & Disburse All
