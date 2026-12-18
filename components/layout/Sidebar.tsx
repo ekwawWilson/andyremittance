@@ -162,6 +162,7 @@ export const receivingNav: NavItem[] = [
   { name: 'Sub-payment Report',    href: '/receiving/sub-payment-report',     icon: icons.chart       },
   { name: 'Additional Till',       href: '/receiving/additional-till-report', icon: icons.ledger      },
   { name: 'My Till',               href: '/receiving/till',                   icon: icons.money       },
+  { name: 'Teller Report',         href: '/receiving/teller-report',          icon: icons.chart       },
   { name: 'Reconciliation',        href: '/receiving/reconciliation',         icon: icons.chart       },
   {
     name: 'Branch Admin', href: '/receiving/admin', icon: icons.settings,

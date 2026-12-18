@@ -535,6 +535,13 @@ class ApiClient {
     return this.request<SubPaymentReportResult>(`/api/transactions/sub-payment-report?${query}`);
   }
 
+  /** Everything that went through a teller's till over a period (see /api/receiving/teller-report). */
+  async getTellerReport(params: { from: string; to: string; tellerId?: string }) {
+    const q = new URLSearchParams({ from: params.from, to: params.to });
+    if (params.tellerId) q.set('tellerId', params.tellerId);
+    return this.request<TellerReport>(`/api/receiving/teller-report?${q}`);
+  }
+
   async getTillStatus(params?: { date?: string; startDate?: string; endDate?: string }) {
     const q = new URLSearchParams();
     if (params?.startDate && params?.endDate) {
@@ -1974,4 +1981,42 @@ export interface ChangeRequest {
     sender: { firstName: string; lastName: string };
     receiver: { firstName: string; lastName: string } | null;
   };
+}
+
+export type TellerReportCategory =
+  | 'PAYOUT' | 'PARTIAL' | 'MULTI' | 'REVERSAL'
+  | 'FROM_VAULT' | 'FROM_BANK' | 'FROM_TELLER'
+  | 'TO_VAULT' | 'TO_BANK' | 'TO_TELLER'
+  | 'ADJUSTMENT' | 'OTHER';
+
+export interface TellerReportEntry {
+  id: string;
+  entryDate: string;
+  createdAt: string;
+  category: TellerReportCategory;
+  moneyIn: number;
+  moneyOut: number;
+  balanceAfter: number;
+  description: string;
+  counterparty: string;
+  mode: string | null;
+  codeType: string | null;
+  transactionId: string | null;
+  transactionCode: string | null;
+  transactionStatus: string | null;
+  senderName: string;
+  receiverName: string;
+  receiverPhone: string;
+  enteredBy: string;
+}
+
+export interface TellerReport {
+  tellers: Array<{ id: string; name: string }>;
+  teller: { id: string; name: string } | null;
+  from: string;
+  to: string;
+  openingBalance: number;
+  closingBalance: number;
+  entries: TellerReportEntry[];
+  truncated: boolean;
 }
